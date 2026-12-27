@@ -2,7 +2,7 @@ module github.com/go-rotini/mcp
 
 go 1.27
 
-toolchain go1.27.3
+toolchain go1.27.5
 
 require (
 	github.com/go-rotini/jsonc v1.1.5
