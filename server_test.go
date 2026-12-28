@@ -61,6 +61,9 @@ func fakeMain(args []string) int {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGTERM)
 		fmt.Fprintln(os.Stderr, "ready")
+		if f := os.Getenv("FAKE_READY_FILE"); f != "" {
+			_ = os.WriteFile(f, nil, 0o600)
+		}
 		select {
 		case <-sig:
 			_ = os.WriteFile(os.Getenv("FAKE_SIGNAL_FILE"), []byte("TERM"), 0o600)
@@ -449,7 +452,7 @@ func TestServer_timeoutSendsSIGTERM(t *testing.T) {
 	}
 	marker := filepath.Join(t.TempDir(), "signal")
 	exe, _ := os.Executable()
-	cs := connect(t, fakeDoc(t), WithTimeout(time.Second),
+	cs := connect(t, fakeDoc(t), WithTimeout(programStart),
 		WithEnv(append(os.Environ(), fakeEnv+"=1", "FAKE_SIGNAL_FILE="+marker)), WithExecutable(exe))
 	res := call(t, cs, "fake_sleep", nil)
 	if !res.IsError || !strings.Contains(text(res), "timeout") {
@@ -483,16 +486,25 @@ func TestServer_cancelSendsSIGTERM(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no SIGTERM; the process is killed")
 	}
-	marker := filepath.Join(t.TempDir(), "signal")
+	marker, ready := filepath.Join(t.TempDir(), "signal"), filepath.Join(t.TempDir(), "ready")
 	exe, _ := os.Executable()
-	cs := connect(t, fakeDoc(t), WithEnv(append(os.Environ(), fakeEnv+"=1", "FAKE_SIGNAL_FILE="+marker)), WithExecutable(exe))
+	cs := connect(t, fakeDoc(t), WithExecutable(exe),
+		WithEnv(append(os.Environ(), fakeEnv+"=1", "FAKE_SIGNAL_FILE="+marker, "FAKE_READY_FILE="+ready)))
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		_, err := cs.CallTool(ctx, &sdk.CallToolParams{Name: "fake_sleep"})
 		done <- err
 	}()
-	time.Sleep(500 * time.Millisecond)
+	// Canceling before the program handles SIGTERM would only show that it was killed.
+	for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Since(start) > 30*time.Second {
+			t.Fatal("the program never started")
+		}
+	}
 	cancel()
 	<-done
 	deadline := time.Now().Add(5 * time.Second)
@@ -764,7 +776,7 @@ func TestServer_stopReachesChildren(t *testing.T) {
 				env = append(env, "FAKE_IGNORE_TERM=1")
 			}
 			exe, _ := os.Executable()
-			cs := connect(t, doc, WithExecutable(exe), WithEnv(env), WithGrace(tc.grace), WithTimeout(2*time.Second))
+			cs := connect(t, doc, WithExecutable(exe), WithEnv(env), WithGrace(tc.grace), WithTimeout(programStart))
 			t.Cleanup(func() { killPID(pidFile) })
 			res := call(t, cs, "spawn", nil)
 			if !res.IsError || !strings.Contains(text(res), "timeout") {
@@ -789,7 +801,7 @@ func TestServer_stopReachesChildren(t *testing.T) {
 // A stopped run's result keeps the end of what the program wrote.
 func TestServer_stoppedKeepsOutputTail(t *testing.T) {
 	exe, _ := os.Executable()
-	cs := connect(t, fakeDoc(t), WithTimeout(time.Second), WithGrace(0), WithExecutable(exe))
+	cs := connect(t, fakeDoc(t), WithTimeout(programStart), WithGrace(0), WithExecutable(exe))
 	res := call(t, cs, "fake_sleep", nil)
 	if !res.IsError || !strings.Contains(text(res), "timeout") || !strings.Contains(text(res), "the end of its stderr:\nready") {
 		t.Fatalf("want the timeout and the stderr tail, got %q", text(res))
